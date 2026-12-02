@@ -1,0 +1,164 @@
+### 1. Mở tệp tạm một lần duy nhất ở đầu phiên:
+
+Bash
+cat << 'EOF' > patch.txt
+
+### 2. Đóng tệp tạm khi đã dán xong tất cả:
+
+Gõ chính xác 3 chữ in hoa EOF trên một dòng trống riêng biệt rồi nhấn Enter.
+
+### 3. Chạy lệnh chốt lại và gộp toàn bộ cùng lúc:
+
+Bash
+python3 apply_patch.py && rm patch.txt
+
+### 4. Đoạn code đặt lên từng REPO để Repo đó có khả năng search diff này. bằng cách đặt vào terminal trên codespace
+sau đó là repo này có khả năng mãi mãi. mỗi lần thực hiện vá thì: theo Quy Trình 3 bước, 1-2-3 bên trên. 
+Cần thực hiện trên codespace của Github
+
+Bash
+cat << 'EOF' > apply_patch.py
+import os, re
+
+IGNORE_DIRS = {".git", "node_modules", "dist", ".next", "coverage", "__pycache__"}
+
+def get_all_repo_files():
+    repo_files = []
+    for root, dirs, files in os.walk("."):
+        dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
+        for file in files:
+            if file in {"patch.txt", "apply_patch.py"}:
+                continue
+            repo_files.append(os.path.relpath(os.path.join(root, file), "."))
+    return repo_files
+
+def resolve_hint(hint, repo_files):
+    hint = hint.strip().strip("`*:# ")
+    if os.path.isfile(hint):
+        return hint
+    matches = [f for f in repo_files if os.path.basename(f) == os.path.basename(hint) and f.endswith(hint)]
+    return matches[0] if len(matches) == 1 else None
+
+def find_files_containing(snippet, repo_files):
+    exact_once = []
+    multi = []
+    for rf in repo_files:
+        try:
+            with open(rf, "r", encoding="utf-8", errors="ignore") as f:
+                cnt = f.read().count(snippet)
+            if cnt == 1:
+                exact_once.append(rf)
+            elif cnt > 1:
+                multi.append(f"{rf} ({cnt} lan)")
+        except Exception:
+            continue
+    return exact_once, multi
+
+if not os.path.exists("patch.txt"):
+    print("[LOI] Khong tim thay file patch.txt")
+    exit(1)
+
+with open("patch.txt", "r", encoding="utf-8") as f:
+    raw = f.read()
+
+repo_files = get_all_repo_files()
+pattern = re.compile(r"(.*?)(<<<< SEARCH\r?\n(.*?)\r?\n====\r?\n(.*?)\r?\n>>>> REPLACE)", re.DOTALL)
+matches = pattern.findall(raw)
+
+if not matches:
+    print("[LOI] Khong tim thay khoi <<<< SEARCH / ==== / >>>> REPLACE nao trong patch.txt")
+    exit(1)
+
+current_hint_file = None
+ok_list = []
+already_applied_list = []
+fail_list = []
+
+for idx, (prefix_text, full_block, search_txt, replace_txt) in enumerate(matches, 1):
+    # Cập nhật gợi ý tên file nếu có xuất hiện ngay phía trên khối
+    for line in reversed(prefix_text.splitlines()):
+        clean = re.sub(r"^(?:###+|//|#|\*\*|`|File:|file:|\s)+", "", line).strip("`*: ")
+        if ("." in clean and "/" in clean) or re.match(r"^[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]+$", clean):
+            found = resolve_hint(clean, repo_files)
+            if found:
+                current_hint_file = found
+                break
+
+    target_file = None
+
+    # Bước 1: Kiểm tra ưu tiên trong file gợi ý gần nhất phía trên
+    if current_hint_file:
+        with open(current_hint_file, "r", encoding="utf-8", errors="ignore") as f:
+            c_txt = f.read()
+        s_cnt = c_txt.count(search_txt)
+        r_cnt = c_txt.count(replace_txt) if replace_txt.strip() else 0
+
+        if s_cnt == 1 and r_cnt == 0:
+            target_file = current_hint_file
+        elif s_cnt == 1 and r_cnt > 0:
+            fail_list.append((idx, f"CANH BAO TRUNG LAP trong {current_hint_file}: Tim thay ca code mo neo (SEARCH) LAN code da va (REPLACE) ({r_cnt} lan)", full_block))
+            continue
+        elif s_cnt > 1:
+            fail_list.append((idx, f"TRUNG MO NEO ({s_cnt} vi tri ben trong cung file {current_hint_file})", full_block))
+            continue
+        elif s_cnt == 0 and r_cnt > 0:
+            already_applied_list.append(f"Khoi {idx} -> Da co san trong: {current_hint_file} (Bo qua)")
+            continue
+
+    # Bước 2: Nếu không có gợi ý hoặc file gợi ý không khớp, tự dò toàn bộ repo
+    if not target_file:
+        s_once, s_multi = find_files_containing(search_txt, repo_files)
+
+        if s_multi:
+            fail_list.append((idx, f"TRUNG MO NEO nhieu lan trong file: {', '.join(s_multi)}", full_block))
+            continue
+        elif len(s_once) > 1:
+            fail_list.append((idx, f"TRUNG MO NEO o nhieu file khac nhau: {s_once}", full_block))
+            continue
+        elif len(s_once) == 1:
+            cand_file = s_once[0]
+            with open(cand_file, "r", encoding="utf-8", errors="ignore") as f:
+                r_cnt = f.read().count(replace_txt) if replace_txt.strip() else 0
+            if r_cnt > 0:
+                fail_list.append((idx, f"CANH BAO TRUNG LAP trong {cand_file}: Tim thay ca code mo neo (SEARCH) LAN code da va (REPLACE) ({r_cnt} lan)", full_block))
+                continue
+            target_file = cand_file
+            current_hint_file = target_file
+        else:
+            # Không tìm thấy SEARCH ở đâu -> Kiểm tra xem REPLACE đã tồn tại sẵn chưa
+            if replace_txt.strip():
+                r_once, r_multi = find_files_containing(replace_txt, repo_files)
+                all_r = r_once + r_multi
+                if all_r:
+                    already_applied_list.append(f"Khoi {idx} -> Da duoc va tu truoc tai: {', '.join(all_r)} (Bo qua)")
+                    continue
+            fail_list.append((idx, "KHONG TIM THAY code mo neo (SEARCH) lan code thay the (REPLACE) o bat ky file nao", full_block))
+            continue
+
+    # Thực thi ghi đè an toàn vào target_file
+    with open(target_file, "r", encoding="utf-8") as f:
+        content = f.read()
+    new_content = content.replace(search_txt, replace_txt, 1)
+    with open(target_file, "w", encoding="utf-8") as f:
+        f.write(new_content)
+    ok_list.append(f"Khoi {idx} -> Da va thanh cong vao: {target_file}")
+
+print("\n==================== BAO CAO TONG KET VA CODE ====================")
+print(f"Tong so khoi quet duoc       : {len(matches)}")
+print(f"- VA THANH CONG (MOI)        : {len(ok_list)} khoi")
+print(f"- DA VA TU TRUOC (BO QUA)    : {len(already_applied_list)} khoi")
+print(f"- THAT BAI / CANH BAO (SUA)  : {len(fail_list)} khoi")
+print("------------------------------------------------------------------")
+for item in ok_list:
+    print(f"  [OK - MOI]    {item}")
+for item in already_applied_list:
+    print(f"  [DA CO SAN]   {item}")
+
+if fail_list:
+    print("\n================ CHI TIET CAC KHOI LOI / CANH BAO ================")
+    for idx, reason, raw_block in fail_list:
+        print(f"\n>>> [LOI KHOI {idx}] Nguyen nhan: {reason}")
+        print(raw_block)
+        print("-" * 66)
+print("==================================================================\n")
+EOF
