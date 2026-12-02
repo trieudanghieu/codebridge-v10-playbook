@@ -162,3 +162,8 @@ if fail_list:
         print("-" * 66)
 print("==================================================================\n")
 EOF
+
+### 5. Đặt lệnh tự động xoá file nháp sau khi vá diff xong. lệnh này đặt vào ngay từ đầu cùng với file code trên.
+
+Bash
+echo "patch.txt" >> .gitignore && rm -f patch.txt
