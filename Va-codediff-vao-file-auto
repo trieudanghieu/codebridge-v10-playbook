@@ -17,6 +17,7 @@ sau đó là repo này có khả năng mãi mãi. mỗi lần thực hiện vá 
 Cần thực hiện trên codespace của Github
 
 Bash
+
 cat << 'EOF' > apply_patch.py
 import os, re
 
@@ -27,7 +28,7 @@ def get_all_repo_files():
     for root, dirs, files in os.walk("."):
         dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
         for file in files:
-            if file in {"patch.txt", "apply_patch.py"}:
+            if file in {"patch.txt", "apply_patch.py", "failed_patches.txt"}:
                 continue
             repo_files.append(os.path.relpath(os.path.join(root, file), "."))
     return repo_files
@@ -70,19 +71,23 @@ if not matches:
     exit(1)
 
 current_hint_file = None
-ok_list = []
-already_applied_list = []
+raw_hint_label = None
+
+ordered_summary = []
 fail_list = []
+cnt_ok = 0
+cnt_skip = 0
+cnt_fail = 0
 
 for idx, (prefix_text, full_block, search_txt, replace_txt) in enumerate(matches, 1):
     # Cập nhật gợi ý tên file nếu có xuất hiện ngay phía trên khối
     for line in reversed(prefix_text.splitlines()):
         clean = re.sub(r"^(?:###+|//|#|\*\*|`|File:|file:|\s)+", "", line).strip("`*: ")
         if ("." in clean and "/" in clean) or re.match(r"^[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]+$", clean):
+            raw_hint_label = clean
             found = resolve_hint(clean, repo_files)
-            if found:
-                current_hint_file = found
-                break
+            current_hint_file = found if found else None
+            break
 
     target_file = None
 
@@ -96,43 +101,65 @@ for idx, (prefix_text, full_block, search_txt, replace_txt) in enumerate(matches
         if s_cnt == 1 and r_cnt == 0:
             target_file = current_hint_file
         elif s_cnt == 1 and r_cnt > 0:
-            fail_list.append((idx, f"CANH BAO TRUNG LAP trong {current_hint_file}: Tim thay ca code mo neo (SEARCH) LAN code da va (REPLACE) ({r_cnt} lan)", full_block))
+            reason = f"TRUNG LAP: Tim thay ca mo neo (SEARCH) LAN code moi (REPLACE) ({r_cnt} lan)"
+            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {current_hint_file} | {reason}")
+            fail_list.append((idx, current_hint_file, reason, full_block))
+            cnt_fail += 1
             continue
         elif s_cnt > 1:
-            fail_list.append((idx, f"TRUNG MO NEO ({s_cnt} vi tri ben trong cung file {current_hint_file})", full_block))
+            reason = f"TRUNG MO NEO: Xuat hien {s_cnt} vi tri trong cung file"
+            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {current_hint_file} | {reason}")
+            fail_list.append((idx, current_hint_file, reason, full_block))
+            cnt_fail += 1
             continue
         elif s_cnt == 0 and r_cnt > 0:
-            already_applied_list.append(f"Khoi {idx} -> Da co san trong: {current_hint_file} (Bo qua)")
+            ordered_summary.append(f"  [DA CO SAN]  Khoi {idx:<2} -> {current_hint_file} | Code moi da ton tai san (Bo qua)")
+            cnt_skip += 1
             continue
 
-    # Bước 2: Nếu không có gợi ý hoặc file gợi ý không khớp, tự dò toàn bộ repo
+    # Bước 2: Nếu không có gợi ý hoặc gợi ý không khớp, tự dò toàn bộ repo
     if not target_file:
         s_once, s_multi = find_files_containing(search_txt, repo_files)
 
         if s_multi:
-            fail_list.append((idx, f"TRUNG MO NEO nhieu lan trong file: {', '.join(s_multi)}", full_block))
+            file_lbl = raw_hint_label or "Tu do repo"
+            reason = f"TRUNG MO NEO nhieu lan trong file: {', '.join(s_multi)}"
+            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {file_lbl} | {reason}")
+            fail_list.append((idx, file_lbl, reason, full_block))
+            cnt_fail += 1
             continue
         elif len(s_once) > 1:
-            fail_list.append((idx, f"TRUNG MO NEO o nhieu file khac nhau: {s_once}", full_block))
+            file_lbl = raw_hint_label or "Tu do repo"
+            reason = f"TRUNG MO NEO o nhieu file khac nhau: {s_once}"
+            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {file_lbl} | {reason}")
+            fail_list.append((idx, file_lbl, reason, full_block))
+            cnt_fail += 1
             continue
         elif len(s_once) == 1:
             cand_file = s_once[0]
             with open(cand_file, "r", encoding="utf-8", errors="ignore") as f:
                 r_cnt = f.read().count(replace_txt) if replace_txt.strip() else 0
             if r_cnt > 0:
-                fail_list.append((idx, f"CANH BAO TRUNG LAP trong {cand_file}: Tim thay ca code mo neo (SEARCH) LAN code da va (REPLACE) ({r_cnt} lan)", full_block))
+                reason = f"TRUNG LAP: Tim thay ca mo neo (SEARCH) LAN code moi (REPLACE) ({r_cnt} lan)"
+                ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {cand_file} | {reason}")
+                fail_list.append((idx, cand_file, reason, full_block))
+                cnt_fail += 1
                 continue
             target_file = cand_file
             current_hint_file = target_file
         else:
-            # Không tìm thấy SEARCH ở đâu -> Kiểm tra xem REPLACE đã tồn tại sẵn chưa
             if replace_txt.strip():
                 r_once, r_multi = find_files_containing(replace_txt, repo_files)
                 all_r = r_once + r_multi
                 if all_r:
-                    already_applied_list.append(f"Khoi {idx} -> Da duoc va tu truoc tai: {', '.join(all_r)} (Bo qua)")
+                    ordered_summary.append(f"  [DA CO SAN]  Khoi {idx:<2} -> {', '.join(all_r)} | Da duoc va tu truoc (Bo qua)")
+                    cnt_skip += 1
                     continue
-            fail_list.append((idx, "KHONG TIM THAY code mo neo (SEARCH) lan code thay the (REPLACE) o bat ky file nao", full_block))
+            file_lbl = raw_hint_label or "Khong ro file"
+            reason = "KHONG TIM THAY mo neo (SEARCH) lan code moi (REPLACE) trong repo"
+            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {file_lbl} | {reason}")
+            fail_list.append((idx, file_lbl, reason, full_block))
+            cnt_fail += 1
             continue
 
     # Thực thi ghi đè an toàn vào target_file
@@ -141,28 +168,43 @@ for idx, (prefix_text, full_block, search_txt, replace_txt) in enumerate(matches
     new_content = content.replace(search_txt, replace_txt, 1)
     with open(target_file, "w", encoding="utf-8") as f:
         f.write(new_content)
-    ok_list.append(f"Khoi {idx} -> Da va thanh cong vao: {target_file}")
+    ordered_summary.append(f"  [OK - MOI]   Khoi {idx:<2} -> {target_file} | Da va thanh cong")
+    cnt_ok += 1
+
+# Xuất nguyên vẹn toàn bộ các khối lỗi ra tệp failed_patches.txt để copy 1 lần sạch sẽ
+if fail_list:
+    with open("failed_patches.txt", "w", encoding="utf-8") as ff:
+        ff.write("# DANH SACH CAC KHOI CODE CHUA VA DUOC - COPY TOAN BO GUI AI SUA LAI MO NEO\n\n")
+        for idx, file_label, reason, raw_block in fail_list:
+            ff.write(f"### [KHOI {idx}] File muc tieu: {file_label} | Ly do: {reason}\n")
+            ff.write(raw_block + "\n\n")
+else:
+    if os.path.exists("failed_patches.txt"):
+        os.remove("failed_patches.txt")
 
 print("\n==================== BAO CAO TONG KET VA CODE ====================")
 print(f"Tong so khoi quet duoc       : {len(matches)}")
-print(f"- VA THANH CONG (MOI)        : {len(ok_list)} khoi")
-print(f"- DA VA TU TRUOC (BO QUA)    : {len(already_applied_list)} khoi")
-print(f"- THAT BAI / CANH BAO (SUA)  : {len(fail_list)} khoi")
+print(f"- VA THANH CONG (MOI)        : {cnt_ok} khoi")
+print(f"- DA VA TU TRUOC (BO QUA)    : {cnt_skip} khoi")
+print(f"- THAT BAI / CANH BAO (SUA)  : {cnt_fail} khoi")
 print("------------------------------------------------------------------")
-for item in ok_list:
-    print(f"  [OK - MOI]    {item}")
-for item in already_applied_list:
-    print(f"  [DA CO SAN]   {item}")
+print("DANH SACH TRINH TU TOAN BO CAC KHOI (TU DAU DEN CUOI):")
+for line in ordered_summary:
+    print(line)
 
 if fail_list:
-    print("\n================ CHI TIET CAC KHOI LOI / CANH BAO ================")
-    for idx, reason, raw_block in fail_list:
-        print(f"\n>>> [LOI KHOI {idx}] Nguyen nhan: {reason}")
+    print("\n================ CHI TIET NGUYEN VAN CAC KHOI LOI ================")
+    print("(Luu y: Toan bo cac khoi nay cung da duoc luu sach vao file 'failed_patches.txt' o cot ben trai)\n")
+    for idx, file_label, reason, raw_block in fail_list:
+        print(f">>> [LOI KHOI {idx}] File muc tieu: {file_label} | Ly do: {reason}")
         print(raw_block)
         print("-" * 66)
 print("==================================================================\n")
 EOF
+grep -qxF "failed_patches.txt" .gitignore || echo "failed_patches.txt" >> .gitignore
+grep -qxF "patch.txt" .gitignore || echo "patch.txt" >> .gitignore
 
+=====
 ### 5. Đặt lệnh tự động xoá file nháp sau khi vá diff xong. lệnh này đặt vào ngay từ đầu cùng với file code trên.
 
 Bash
