@@ -19,7 +19,7 @@ Cần thực hiện trên codespace của Github
 Bash
 
 cat << 'EOF' > apply_patch.py
-import os, re
+import os, re, difflib
 
 IGNORE_DIRS = {".git", "node_modules", "dist", ".next", "coverage", "__pycache__"}
 
@@ -33,27 +33,219 @@ def get_all_repo_files():
             repo_files.append(os.path.relpath(os.path.join(root, file), "."))
     return repo_files
 
-def resolve_hint(hint, repo_files):
-    hint = hint.strip().strip("`*:# ")
+def extract_path_from_line(line):
+    clean = re.sub(r"^(?:###+|//|#|\*\*|`|File:|file:|\s)+", "", line).strip("`*: ")
+    if " " in clean:
+        return None
+    if ("." in clean and "/" in clean) or re.match(r"^[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]+$", clean):
+        return clean
+    return None
+
+def resolve_existing_file(hint, repo_files):
+    if not hint:
+        return None
     if os.path.isfile(hint):
         return hint
     matches = [f for f in repo_files if os.path.basename(f) == os.path.basename(hint) and f.endswith(hint)]
     return matches[0] if len(matches) == 1 else None
 
-def find_files_containing(snippet, repo_files):
-    exact_once = []
-    multi = []
+def normalize_syntax(line):
+    s = line.strip()
+    s = s.replace('"', "'").replace("`", "'")
+    s = re.sub(r"[;,]+$", "", s)
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+def get_min_indent(lines):
+    non_empty = [l for l in lines if l.strip()]
+    if not non_empty:
+        return ""
+    return min((re.match(r"^[ \t]*", l).group(0) for l in non_empty), key=len)
+
+def adjust_indentation(replace_lines, search_lines, orig_lines):
+    s_ind = get_min_indent(search_lines)
+    o_ind = get_min_indent(orig_lines)
+    if o_ind == s_ind:
+        return replace_lines
+    if o_ind.startswith(s_ind):
+        delta = o_ind[len(s_ind):]
+        return [delta + l if l.strip() else l for l in replace_lines]
+    if s_ind.startswith(o_ind):
+        cut = len(s_ind) - len(o_ind)
+        res = []
+        for l in replace_lines:
+            if not l.strip():
+                res.append(l)
+            elif len(l) >= cut and not l[:cut].strip():
+                res.append(l[cut:])
+            else:
+                res.append(l)
+        return res
+    return replace_lines
+
+def has_elided_lines(search_txt):
+    for l in search_txt.splitlines():
+        st = l.strip()
+        if st in {"...", "// ...", "# ...", "/* ... */", "{/* ... */}"}:
+            return True
+    return False
+
+def find_smart_matches_in_content(content, search_txt):
+    """
+    Trả về tuple: (tier_name, list_of_tuples (start_char, end_char, matched_raw_text, adjusted_replace_text))
+    """
+    norm_content = content.replace("\r\n", "\n")
+    norm_search = search_txt.replace("\r\n", "\n")
+
+    # TẦNG 1: KHỚP NGUYÊN BẢN 100% (EXACT)
+    exact_hits = []
+    start = 0
+    while True:
+        idx = norm_content.find(norm_search, start)
+        if idx == -1:
+            break
+        exact_hits.append((idx, idx + len(norm_search), norm_search, None))
+        start = idx + 1
+    if exact_hits:
+        return "EXACT", exact_hits
+
+    orig_lines = norm_content.splitlines(keepends=True)
+    orig_stripped = [l.strip() for l in orig_lines]
+    orig_non_empty_indices = [i for i, l in enumerate(orig_stripped) if l != ""]
+    orig_non_empty_vals = [orig_stripped[i] for i in orig_non_empty_indices]
+
+    search_lines = norm_search.splitlines()
+    search_non_empty = [l.strip() for l in search_lines if l.strip() != ""]
+    if not search_non_empty:
+        return "NONE", []
+
+    # TẦNG 2: KHỚP BỎ QUA THỤT DÒNG & DÒNG TRỐNG THỪA (INDENT_TOLERANT)
+    m_len = len(search_non_empty)
+    n_len = len(orig_non_empty_vals)
+    t2_hits = []
+    if m_len <= n_len:
+        for k in range(n_len - m_len + 1):
+            if orig_non_empty_vals[k:k + m_len] == search_non_empty:
+                start_line = orig_non_empty_indices[k]
+                end_line = orig_non_empty_indices[k + m_len - 1]
+                matched_lines = orig_lines[start_line:end_line + 1]
+                char_start = sum(len(x) for x in orig_lines[:start_line])
+                char_end = char_start + sum(len(x) for x in matched_lines)
+                t2_hits.append((char_start, char_end, "".join(matched_lines), matched_lines))
+    if t2_hits:
+        return "INDENT_TOLERANT", t2_hits
+
+    # TẦNG 3: CHUẨN HÓA CÚ PHÁP TRÌNH BÀY (DẤU NHÁY, CHẤM PHẨY, KHOẢNG TRẮNG)
+    if m_len >= 2:
+        search_syn = [normalize_syntax(x) for x in search_non_empty]
+        orig_syn = [normalize_syntax(x) for x in orig_non_empty_vals]
+        t3_hits = []
+        if m_len <= n_len:
+            for k in range(n_len - m_len + 1):
+                if orig_syn[k:k + m_len] == search_syn:
+                    start_line = orig_non_empty_indices[k]
+                    end_line = orig_non_empty_indices[k + m_len - 1]
+                    matched_lines = orig_lines[start_line:end_line + 1]
+                    char_start = sum(len(x) for x in orig_lines[:start_line])
+                    char_end = char_start + sum(len(x) for x in matched_lines)
+                    t3_hits.append((char_start, char_end, "".join(matched_lines), matched_lines))
+        if t3_hits:
+            return "SYNTAX_NORMALIZED", t3_hits
+
+    # TẦNG 4: KHỚP TƯƠNG ĐỒNG CẤU TRÚC CAO (>= 92%) CÓ KHÓA 2 ĐẦU BIÊN (FUZZY_ANCHORED)
+    if m_len >= 4 and m_len <= n_len:
+        first_anchor = normalize_syntax(search_non_empty[0])
+        last_anchor = normalize_syntax(search_non_empty[-1])
+        search_joined = "\n".join(normalize_syntax(x) for x in search_non_empty)
+
+        scored_candidates = []
+        for k in range(n_len):
+            if normalize_syntax(orig_non_empty_vals[k]) != first_anchor:
+                continue
+            # Cho phép độ dài khối thực tế chênh lệch tối đa +-2 câu lệnh so với SEARCH
+            min_end = max(k + 3, k + m_len - 3)
+            max_end = min(n_len - 1, k + m_len + 2)
+            for end_k in range(min_end, max_end + 1):
+                if normalize_syntax(orig_non_empty_vals[end_k]) != last_anchor:
+                    continue
+                cand_joined = "\n".join(normalize_syntax(x) for x in orig_non_empty_vals[k:end_k + 1])
+                ratio = difflib.SequenceMatcher(None, search_joined, cand_joined).ratio()
+                if ratio >= 0.92:
+                    start_line = orig_non_empty_indices[k]
+                    end_line = orig_non_empty_indices[end_k]
+                    matched_lines = orig_lines[start_line:end_line + 1]
+                    char_start = sum(len(x) for x in orig_lines[:start_line])
+                    char_end = char_start + sum(len(x) for x in matched_lines)
+                    scored_candidates.append((ratio, char_start, char_end, "".join(matched_lines), matched_lines))
+
+        if scored_candidates:
+            scored_candidates.sort(key=lambda x: x[0], reverse=True)
+            best = scored_candidates[0]
+            # Đảm bảo vị trí tốt nhất vượt trội rõ rệt so với vị trí thứ 2 (nếu có)
+            if len(scored_candidates) == 1 or (best[0] - scored_candidates[1][0] >= 0.08):
+                pct = int(round(best[0] * 100))
+                return f"FUZZY_ANCHORED_{pct}%", [(best[1], best[2], best[3], best[4])]
+            else:
+                return "FUZZY_AMBIGUOUS", scored_candidates
+
+    return "NONE", []
+
+def apply_match_to_file(filepath, tier, hit, search_txt, replace_txt):
+    with open(filepath, "r", encoding="utf-8") as f:
+        norm_content = f.read().replace("\r\n", "\n")
+    char_start, char_end, _, matched_lines = hit
+    norm_replace = replace_txt.replace("\r\n", "\n")
+
+    if tier == "EXACT" or not matched_lines:
+        final_replace = norm_replace
+    else:
+        rep_lines = norm_replace.splitlines()
+        s_lines = search_txt.replace("\r\n", "\n").splitlines()
+        adjusted = adjust_indentation(rep_lines, s_lines, matched_lines)
+        final_replace = "\n".join(adjusted)
+        if matched_lines[-1].endswith("\n"):
+            final_replace += "\n"
+
+    new_content = norm_content[:char_start] + final_replace + norm_content[char_end:]
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write(new_content)
+
+def check_already_applied_in_content(content, replace_txt):
+    if not replace_txt.strip():
+        return False
+    tier, hits = find_smart_matches_in_content(content, replace_txt)
+    return tier in {"EXACT", "INDENT_TOLERANT", "SYNTAX_NORMALIZED"} and len(hits) > 0
+
+def find_files_smart(snippet, repo_files):
+    found_single = []
+    found_multi = []
     for rf in repo_files:
         try:
             with open(rf, "r", encoding="utf-8", errors="ignore") as f:
-                cnt = f.read().count(snippet)
-            if cnt == 1:
-                exact_once.append(rf)
-            elif cnt > 1:
-                multi.append(f"{rf} ({cnt} lan)")
+                c = f.read()
+            tier, hits = find_smart_matches_in_content(c, snippet)
+            if tier == "FUZZY_AMBIGUOUS":
+                found_multi.append(f"{rf} (nhieu vi tri tuong dong)")
+            elif len(hits) == 1:
+                found_single.append((rf, tier, hits[0]))
+            elif len(hits) > 1:
+                found_multi.append(f"{rf} ({len(hits)} vi tri)")
         except Exception:
             continue
-    return exact_once, multi
+    return found_single, found_multi
+
+def find_already_applied_repo(replace_txt, repo_files):
+    if not replace_txt.strip():
+        return []
+    matched_files = []
+    for rf in repo_files:
+        try:
+            with open(rf, "r", encoding="utf-8", errors="ignore") as f:
+                if check_already_applied_in_content(f.read(), replace_txt):
+                    matched_files.append(rf)
+        except Exception:
+            continue
+    return matched_files
 
 if not os.path.exists("patch.txt"):
     print("[LOI] Khong tim thay file patch.txt")
@@ -63,115 +255,192 @@ with open("patch.txt", "r", encoding="utf-8") as f:
     raw = f.read()
 
 repo_files = get_all_repo_files()
-pattern = re.compile(r"(.*?)(<<<< SEARCH\r?\n(.*?)\r?\n====\r?\n(.*?)\r?\n>>>> REPLACE)", re.DOTALL)
-matches = pattern.findall(raw)
 
-if not matches:
-    print("[LOI] Khong tim thay khoi <<<< SEARCH / ==== / >>>> REPLACE nao trong patch.txt")
+token_pattern = re.compile(
+    r"(?P<diff><<<< SEARCH\r?\n(?P<search>.*?)\r?\n====\r?\n(?P<replace>.*?)\r?\n>>>> REPLACE)"
+    r"|(?P<fenced>```[a-zA-Z0-9_-]*\r?\n(?P<code>.*?)\r?\n```)",
+    re.DOTALL
+)
+
+operations = []
+last_end = 0
+current_hint_raw = None
+
+for m in token_pattern.finditer(raw):
+    prefix_text = raw[last_end:m.start()]
+    last_end = m.end()
+
+    local_hint = None
+    for line in reversed(prefix_text.splitlines()):
+        p = extract_path_from_line(line)
+        if p:
+            local_hint = p
+            current_hint_raw = p
+            break
+
+    if m.group("diff"):
+        operations.append({
+            "type": "DIFF",
+            "hint_raw": current_hint_raw,
+            "full_block": m.group("diff"),
+            "search": m.group("search"),
+            "replace": m.group("replace")
+        })
+    elif m.group("fenced"):
+        code_body = m.group("code")
+        if local_hint and "<<<< SEARCH" not in code_body:
+            operations.append({
+                "type": "FULL",
+                "hint_raw": local_hint,
+                "full_block": f"### {local_hint}\n{m.group('fenced')}",
+                "code": code_body
+            })
+
+if not operations:
+    print("[LOI] Khong tim thay khoi SEARCH/REPLACE hay khoi Full File hop le nao trong patch.txt")
     exit(1)
-
-current_hint_file = None
-raw_hint_label = None
 
 ordered_summary = []
 fail_list = []
-cnt_ok = 0
-cnt_skip = 0
-cnt_fail = 0
+cnt_ok, cnt_skip, cnt_fail = 0, 0, 0
 
-for idx, (prefix_text, full_block, search_txt, replace_txt) in enumerate(matches, 1):
-    # Cập nhật gợi ý tên file nếu có xuất hiện ngay phía trên khối
-    for line in reversed(prefix_text.splitlines()):
-        clean = re.sub(r"^(?:###+|//|#|\*\*|`|File:|file:|\s)+", "", line).strip("`*: ")
-        if ("." in clean and "/" in clean) or re.match(r"^[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]+$", clean):
-            raw_hint_label = clean
-            found = resolve_hint(clean, repo_files)
-            current_hint_file = found if found else None
-            break
+TIER_LABELS = {
+    "EXACT": "Khop chuan 100%",
+    "INDENT_TOLERANT": "Khop thong minh (Tu bu lech thut dong / dong trong)",
+    "SYNTAX_NORMALIZED": "Khop thong minh (Chuan hoa dau nhay / cham phay)"
+}
 
-    target_file = None
+for idx, op in enumerate(operations, 1):
+    hint_raw = op["hint_raw"]
+    existing_file = resolve_existing_file(hint_raw, repo_files)
 
-    # Bước 1: Kiểm tra ưu tiên trong file gợi ý gần nhất phía trên
-    if current_hint_file:
-        with open(current_hint_file, "r", encoding="utf-8", errors="ignore") as f:
+    # --- XỬ LÝ KHỐI FULL FILE ---
+    if op["type"] == "FULL":
+        new_code = op["code"].replace("\r\n", "\n")
+        target_path = existing_file if existing_file else hint_raw
+
+        if os.path.isfile(target_path):
+            with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
+                old_code = f.read().replace("\r\n", "\n")
+            if old_code.strip() == new_code.strip():
+                ordered_summary.append(f"  [DA CO SAN]    Khoi {idx:<2} -> {target_path} | Noi dung Full File giong het hien tai (Bo qua)")
+                cnt_skip += 1
+                continue
+            with open(target_path, "w", encoding="utf-8") as f:
+                f.write(new_code)
+            ordered_summary.append(f"  [OK - FULL]    Khoi {idx:<2} -> {target_path} | Da ghi de toan bo file")
+            cnt_ok += 1
+        else:
+            parent_dir = os.path.dirname(target_path)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+            with open(target_path, "w", encoding="utf-8") as f:
+                f.write(new_code)
+            if target_path not in repo_files:
+                repo_files.append(target_path)
+            ordered_summary.append(f"  [OK - TAO MOI] Khoi {idx:<2} -> {target_path} | Da tao file moi va chen full code")
+            cnt_ok += 1
+        continue
+
+    # --- XỬ LÝ KHỐI DIFF (SEARCH / REPLACE) ---
+    full_block = op["full_block"]
+    search_txt = op["search"]
+    replace_txt = op["replace"]
+
+    # Chặn an toàn nếu AI viết tắt dấu ba chấm (...) bên trong SEARCH
+    if has_elided_lines(search_txt):
+        file_lbl = existing_file or hint_raw or "Khong ro file"
+        reason = "MO NEO BI RUT GON (...): AI viet tat dau ba cham ben trong SEARCH, can yeu cau AI viet day du"
+        ordered_summary.append(f"  [LOI]          Khoi {idx:<2} -> {file_lbl} | {reason}")
+        fail_list.append((idx, file_lbl, reason, full_block))
+        cnt_fail += 1
+        continue
+
+    matched_target = None  # (filepath, tier, hit)
+
+    # Bước 1: Kiểm tra ưu tiên trong file gợi ý gần nhất
+    if existing_file:
+        with open(existing_file, "r", encoding="utf-8", errors="ignore") as f:
             c_txt = f.read()
-        s_cnt = c_txt.count(search_txt)
-        r_cnt = c_txt.count(replace_txt) if replace_txt.strip() else 0
+        tier, hits = find_smart_matches_in_content(c_txt, search_txt)
+        already_r = check_already_applied_in_content(c_txt, replace_txt)
 
-        if s_cnt == 1 and r_cnt == 0:
-            target_file = current_hint_file
-        elif s_cnt == 1 and r_cnt > 0:
-            reason = f"TRUNG LAP: Tim thay ca mo neo (SEARCH) LAN code moi (REPLACE) ({r_cnt} lan)"
-            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {current_hint_file} | {reason}")
-            fail_list.append((idx, current_hint_file, reason, full_block))
+        if tier == "FUZZY_AMBIGUOUS":
+            reason = "TRUNG MO NEO TUONG DONG: Nhieu doan code trong file giong nhau >= 92%"
+            ordered_summary.append(f"  [LOI]          Khoi {idx:<2} -> {existing_file} | {reason}")
+            fail_list.append((idx, existing_file, reason, full_block))
             cnt_fail += 1
             continue
-        elif s_cnt > 1:
-            reason = f"TRUNG MO NEO: Xuat hien {s_cnt} vi tri trong cung file"
-            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {current_hint_file} | {reason}")
-            fail_list.append((idx, current_hint_file, reason, full_block))
+        elif len(hits) == 1 and not already_r:
+            matched_target = (existing_file, tier, hits[0])
+        elif len(hits) == 1 and already_r:
+            reason = "CANH BAO TRUNG LAP: Tim thay ca mo neo (SEARCH) LAN code moi (REPLACE) trong file"
+            ordered_summary.append(f"  [LOI]          Khoi {idx:<2} -> {existing_file} | {reason}")
+            fail_list.append((idx, existing_file, reason, full_block))
             cnt_fail += 1
             continue
-        elif s_cnt == 0 and r_cnt > 0:
-            ordered_summary.append(f"  [DA CO SAN]  Khoi {idx:<2} -> {current_hint_file} | Code moi da ton tai san (Bo qua)")
+        elif len(hits) > 1:
+            reason = f"TRUNG MO NEO: Xuat hien {len(hits)} vi tri trong cung file"
+            ordered_summary.append(f"  [LOI]          Khoi {idx:<2} -> {existing_file} | {reason}")
+            fail_list.append((idx, existing_file, reason, full_block))
+            cnt_fail += 1
+            continue
+        elif len(hits) == 0 and already_r:
+            ordered_summary.append(f"  [DA CO SAN]    Khoi {idx:<2} -> {existing_file} | Code moi da ton tai san (Bo qua)")
             cnt_skip += 1
             continue
 
-    # Bước 2: Nếu không có gợi ý hoặc gợi ý không khớp, tự dò toàn bộ repo
-    if not target_file:
-        s_once, s_multi = find_files_containing(search_txt, repo_files)
+    # Bước 2: Tự dò thông minh toàn bộ repo nếu không có gợi ý hoặc file gợi ý không khớp
+    if not matched_target:
+        s_single, s_multi = find_files_smart(search_txt, repo_files)
 
         if s_multi:
-            file_lbl = raw_hint_label or "Tu do repo"
+            file_lbl = hint_raw or "Tu do repo"
             reason = f"TRUNG MO NEO nhieu lan trong file: {', '.join(s_multi)}"
-            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {file_lbl} | {reason}")
+            ordered_summary.append(f"  [LOI]          Khoi {idx:<2} -> {file_lbl} | {reason}")
             fail_list.append((idx, file_lbl, reason, full_block))
             cnt_fail += 1
             continue
-        elif len(s_once) > 1:
-            file_lbl = raw_hint_label or "Tu do repo"
-            reason = f"TRUNG MO NEO o nhieu file khac nhau: {s_once}"
-            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {file_lbl} | {reason}")
+        elif len(s_single) > 1:
+            file_lbl = hint_raw or "Tu do repo"
+            files_str = [x[0] for x in s_single]
+            reason = f"TRUNG MO NEO o nhieu file khac nhau: {files_str}"
+            ordered_summary.append(f"  [LOI]          Khoi {idx:<2} -> {file_lbl} | {reason}")
             fail_list.append((idx, file_lbl, reason, full_block))
             cnt_fail += 1
             continue
-        elif len(s_once) == 1:
-            cand_file = s_once[0]
+        elif len(s_single) == 1:
+            cand_file, cand_tier, cand_hit = s_single[0]
             with open(cand_file, "r", encoding="utf-8", errors="ignore") as f:
-                r_cnt = f.read().count(replace_txt) if replace_txt.strip() else 0
-            if r_cnt > 0:
-                reason = f"TRUNG LAP: Tim thay ca mo neo (SEARCH) LAN code moi (REPLACE) ({r_cnt} lan)"
-                ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {cand_file} | {reason}")
+                already_r = check_already_applied_in_content(f.read(), replace_txt)
+            if already_r:
+                reason = "CANH BAO TRUNG LAP: Tim thay ca mo neo (SEARCH) LAN code moi (REPLACE) trong file"
+                ordered_summary.append(f"  [LOI]          Khoi {idx:<2} -> {cand_file} | {reason}")
                 fail_list.append((idx, cand_file, reason, full_block))
                 cnt_fail += 1
                 continue
-            target_file = cand_file
-            current_hint_file = target_file
+            matched_target = (cand_file, cand_tier, cand_hit)
         else:
-            if replace_txt.strip():
-                r_once, r_multi = find_files_containing(replace_txt, repo_files)
-                all_r = r_once + r_multi
-                if all_r:
-                    ordered_summary.append(f"  [DA CO SAN]  Khoi {idx:<2} -> {', '.join(all_r)} | Da duoc va tu truoc (Bo qua)")
-                    cnt_skip += 1
-                    continue
-            file_lbl = raw_hint_label or "Khong ro file"
-            reason = "KHONG TIM THAY mo neo (SEARCH) lan code moi (REPLACE) trong repo"
-            ordered_summary.append(f"  [LOI]        Khoi {idx:<2} -> {file_lbl} | {reason}")
+            r_files = find_already_applied_repo(replace_txt, repo_files)
+            if r_files:
+                ordered_summary.append(f"  [DA CO SAN]    Khoi {idx:<2} -> {', '.join(r_files)} | Da duoc va tu truoc (Bo qua)")
+                cnt_skip += 1
+                continue
+            file_lbl = hint_raw or "Khong ro file"
+            reason = "KHONG TIM THAY mo neo (ke ca sau khi thu bu lech thut dong & chuan hoa)"
+            ordered_summary.append(f"  [LOI]          Khoi {idx:<2} -> {file_lbl} | {reason}")
             fail_list.append((idx, file_lbl, reason, full_block))
             cnt_fail += 1
             continue
 
-    # Thực thi ghi đè an toàn vào target_file
-    with open(target_file, "r", encoding="utf-8") as f:
-        content = f.read()
-    new_content = content.replace(search_txt, replace_txt, 1)
-    with open(target_file, "w", encoding="utf-8") as f:
-        f.write(new_content)
-    ordered_summary.append(f"  [OK - MOI]   Khoi {idx:<2} -> {target_file} | Da va thanh cong")
+    # Thực thi ghi đè an toàn kèm tự động bù thụt dòng
+    t_file, t_tier, t_hit = matched_target
+    apply_match_to_file(t_file, t_tier, t_hit, search_txt, replace_txt)
+    tier_desc = TIER_LABELS.get(t_tier, f"Khop cau truc khoa 2 bien ({t_tier.split('_')[-1]})")
+    tag = "[OK - VA DIFF]" if t_tier == "EXACT" else "[OK - VA SMART]"
+    ordered_summary.append(f"  {tag:<14} Khoi {idx:<2} -> {t_file} | {tier_desc}")
     cnt_ok += 1
 
-# Xuất nguyên vẹn toàn bộ các khối lỗi ra tệp failed_patches.txt để copy 1 lần sạch sẽ
 if fail_list:
     with open("failed_patches.txt", "w", encoding="utf-8") as ff:
         ff.write("# DANH SACH CAC KHOI CODE CHUA VA DUOC - COPY TOAN BO GUI AI SUA LAI MO NEO\n\n")
@@ -183,9 +452,9 @@ else:
         os.remove("failed_patches.txt")
 
 print("\n==================== BAO CAO TONG KET VA CODE ====================")
-print(f"Tong so khoi quet duoc       : {len(matches)}")
-print(f"- VA THANH CONG (MOI)        : {cnt_ok} khoi")
-print(f"- DA VA TU TRUOC (BO QUA)    : {cnt_skip} khoi")
+print(f"Tong so khoi quet duoc       : {len(operations)}")
+print(f"- THANH CONG (DIFF/FULL/MOI) : {cnt_ok} khoi")
+print(f"- DA CO SAN (BO QUA)         : {cnt_skip} khoi")
 print(f"- THAT BAI / CANH BAO (SUA)  : {cnt_fail} khoi")
 print("------------------------------------------------------------------")
 print("DANH SACH TRINH TU TOAN BO CAC KHOI (TU DAU DEN CUOI):")
