@@ -1,0 +1,1136 @@
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+if [ -n "$REPO_ROOT" ]; then cd "$REPO_ROOT"; fi
+
+cat << 'EOF' > apply_patch.py
+#!/usr/bin/env python3
+import os
+import re
+import sys
+import ast
+import json
+import shutil
+import difflib
+import argparse
+from datetime import datetime
+
+IGNORE_DIRS = {".git", "node_modules", "dist", ".next", "coverage", "__pycache__", ".patch_backups"}
+IGNORE_FILES = {"patch.txt", "apply_patch.py", "failed_patches.txt"}
+BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf", ".pdf", ".zip", ".gz",
+    ".tar", ".7z", ".rar", ".wasm", ".sqlite", ".db", ".exe", ".dll",
+    ".so", ".dylib", ".pyc", ".pyo", ".mp3", ".mp4", ".mov", ".avi"
+}
+ALLOWED_EXTENSIONLESS_FILES = {"Dockerfile", "Makefile", "Procfile", "Jenkinsfile", "Vagrantfile"}
+
+
+class BinaryEncodingError(Exception):
+    pass
+
+
+def normalize_relpath(p):
+    if not p:
+        return p
+    p = p.replace("\\", "/").strip()
+    if p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def is_binary_path(filepath):
+    _, ext = os.path.splitext(filepath.lower())
+    return ext in BINARY_EXTS
+
+
+def read_text_strict(filepath):
+    with open(filepath, "rb") as f:
+        raw = f.read()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff", b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        raise BinaryEncodingError(f"[CORRUPTED_BINARY_ENCODING] File '{filepath}' dang o dinh dang UTF-16/UTF-32")
+    if b"\x00" in raw:
+        raise BinaryEncodingError(f"[CORRUPTED_BINARY_ENCODING] File '{filepath}' chua byte NUL (\\x00) / nhi phan")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise BinaryEncodingError(f"[CORRUPTED_BINARY_ENCODING] File '{filepath}' khong phai UTF-8 hop le: {e}")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_text_for_scan(filepath):
+    if is_binary_path(filepath):
+        return None
+    try:
+        return read_text_strict(filepath)
+    except Exception:
+        return None
+
+
+def write_text_clean(filepath, text):
+    clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    if clean.startswith("\ufeff"):
+        clean = clean[1:]
+    parent = os.path.dirname(filepath)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(filepath, "w", encoding="utf-8", newline="\n") as f:
+        f.write(clean)
+
+
+def get_all_repo_files():
+    repo_files = []
+    for root, dirs, files in os.walk("."):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS)
+        for file in sorted(files):
+            if file in IGNORE_FILES:
+                continue
+            rel = normalize_relpath(os.path.relpath(os.path.join(root, file), "."))
+            repo_files.append(rel)
+    return repo_files
+
+
+def extract_path_from_line(line):
+    clean = re.sub(r"^(?:###+|//|#|\*\*|`|File:|file:|Path:|path:|\s)+", "", line).strip("`*: \t")
+    if not clean or " " in clean or "://" in clean:
+        return None
+    clean = normalize_relpath(clean)
+    base = os.path.basename(clean)
+    if base in ALLOWED_EXTENSIONLESS_FILES or (base.startswith(".") and len(base) > 1 and ".." not in base):
+        return clean
+    if re.match(r"^(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]*[a-zA-Z][a-zA-Z0-9]*$", clean):
+        return clean
+    return None
+
+
+def resolve_existing_file(hint, repo_files):
+    if not hint:
+        return None
+    hint = normalize_relpath(hint)
+    if hint in repo_files or os.path.isfile(hint):
+        return hint
+    if "/" not in hint:
+        matches = [f for f in repo_files if os.path.basename(f) == hint]
+    else:
+        matches = [f for f in repo_files if f == hint or f.endswith("/" + hint)]
+    return matches[0] if len(matches) == 1 else None
+
+
+# ---------------- PARSER CHỐNG ĐỤNG ĐỘ (TAG ĐỘNG + FULL_FILE + FENCE + JSON FALLBACK) ----------------
+
+RE_FULL_START = re.compile(r"^(?P<arrows><{4,})\s+FULL_FILE(?:\s+(?P<path>.+?))?\s*$")
+RE_SEARCH_START = re.compile(r"^(?P<arrows><{4,})\s+SEARCH(?:\s+\[(?P<id>[^\]]+)\])?\s*$")
+RE_FENCE_OPEN = re.compile(r"^(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+
+
+def parse_sr_lines(lines, inherited_hint=None):
+    operations = []
+    recent_lines = []
+    i = 0
+    n = len(lines)
+
+    def pull_local_hint():
+        for ln in reversed(recent_lines):
+            p = extract_path_from_line(ln)
+            if p:
+                return p
+        return None
+
+    current_hint = inherited_hint
+
+    while i < n:
+        line = lines[i]
+
+        # 1. Khối tường minh <<<< FULL_FILE [path] ... >>>> END_FILE
+        m_full = RE_FULL_START.match(line)
+        if m_full:
+            width = len(m_full.group("arrows"))
+            explicit_path = m_full.group("path")
+            hint = normalize_relpath(explicit_path) if explicit_path else (pull_local_hint() or current_hint)
+            end_re = re.compile(rf"^>{{{width},}}\s+END_FILE\s*$")
+            j = i + 1
+            while j < n and not end_re.match(lines[j]):
+                j += 1
+            if j < n:
+                body = "\n".join(lines[i + 1:j]) + ("\n" if j > i + 1 else "")
+                raw_block = "\n".join(lines[i:j + 1])
+                if hint:
+                    current_hint = hint
+                    operations.append({
+                        "type": "FULL",
+                        "hint_raw": hint,
+                        "full_block": f"### {hint}\n{raw_block}",
+                        "code": body
+                    })
+                else:
+                    operations.append({
+                        "type": "PARSE_ERROR",
+                        "hint_raw": "Khong ro file",
+                        "full_block": raw_block,
+                        "reason": "KHOI FULL_FILE THIEU DUONG DAN FILE MUC TIEU"
+                    })
+                recent_lines = []
+                i = j + 1
+                continue
+
+        # 2. Khối <<<< SEARCH [ID] ... ==== [ID] ... >>>> REPLACE [ID]
+        m_search = RE_SEARCH_START.match(line)
+        if m_search:
+            local_hint = pull_local_hint()
+            if local_hint:
+                current_hint = local_hint
+            width = len(m_search.group("arrows"))
+            tag_id = m_search.group("id")
+
+            if tag_id:
+                esc_id = re.escape(tag_id)
+                sep_re = re.compile(rf"^={{4,}}\s+\[{esc_id}\]\s*$")
+                end_re = re.compile(rf"^>{{4,}}\s+REPLACE\s+\[{esc_id}\]\s*$")
+                j = i + 1
+                sep_indices = []
+                end_idx = None
+                while j < n:
+                    if end_re.match(lines[j]):
+                        end_idx = j
+                        break
+                    if sep_re.match(lines[j]):
+                        sep_indices.append(j)
+                    j += 1
+            else:
+                sep_re = re.compile(rf"^={{{width},}}\s*$")
+                end_re = re.compile(rf"^>{{{width},}}\s+REPLACE\s*$")
+                nested_start_re = re.compile(rf"^<{{{width},}}\s+SEARCH(?:\s+\[[^\]]+\])?\s*$")
+                j = i + 1
+                depth = 1
+                sep_indices = []
+                end_idx = None
+                while j < n:
+                    if width == 4 and nested_start_re.match(lines[j]):
+                        depth += 1
+                    elif end_re.match(lines[j]):
+                        depth -= 1
+                        if depth == 0:
+                            end_idx = j
+                            break
+                    elif depth == 1 and sep_re.match(lines[j]):
+                        sep_indices.append(j)
+                    j += 1
+
+            if end_idx is None:
+                raw_block = "\n".join(lines[i:min(n, i + 25)])
+                operations.append({
+                    "type": "PARSE_ERROR",
+                    "hint_raw": current_hint or "Khong ro file",
+                    "full_block": raw_block,
+                    "reason": "KHOI SEARCH THIEU THE DONG '>>>> REPLACE' TUONG UNG"
+                })
+                recent_lines = []
+                i = n
+                continue
+
+            raw_block = "\n".join(lines[i:end_idx + 1])
+            if len(sep_indices) == 0:
+                operations.append({
+                    "type": "PARSE_ERROR",
+                    "hint_raw": current_hint or "Khong ro file",
+                    "full_block": raw_block,
+                    "reason": "KHOI SEARCH THIEU DONG PHAN CACH '====' TUONG UNG"
+                })
+                recent_lines = []
+                i = end_idx + 1
+                continue
+
+            if len(sep_indices) > 1:
+                operations.append({
+                    "type": "PARSE_ERROR",
+                    "hint_raw": current_hint or "Khong ro file",
+                    "full_block": raw_block,
+                    "reason": (
+                        f"DUNG DO DAU PHAN CACH ({len(sep_indices)} dong '====' trong cung khoi). "
+                        "Hay dung tag dong '<<<<<< SEARCH [ID]' / '====== [ID]' / '>>>>>> REPLACE [ID]'!"
+                    )
+                })
+                recent_lines = []
+                i = end_idx + 1
+                continue
+
+            sep_idx = sep_indices[0]
+            search_txt = "\n".join(lines[i + 1:sep_idx])
+            replace_txt = "\n".join(lines[sep_idx + 1:end_idx])
+            operations.append({
+                "type": "DIFF",
+                "hint_raw": current_hint,
+                "full_block": raw_block,
+                "search": search_txt,
+                "replace": replace_txt
+            })
+            recent_lines = []
+            i = end_idx + 1
+            continue
+
+        # 3. Khối Markdown Fenced Code (``` hoặc ~~~)
+        m_fence = RE_FENCE_OPEN.match(line)
+        if m_fence:
+            fence = m_fence.group("fence")
+            f_char = fence[0]
+            f_len = len(fence)
+            info = m_fence.group("info")
+            if not (f_char == "`" and "`" in info):
+                close_re = re.compile(rf"^{re.escape(f_char)}{{{f_len},}}\s*$")
+                j = i + 1
+                while j < n and not close_re.match(lines[j]):
+                    j += 1
+                if j < n:
+                    local_hint = pull_local_hint()
+                    inner_lines = lines[i + 1:j]
+                    has_sr_inside = any(RE_SEARCH_START.match(l) for l in inner_lines)
+                    if has_sr_inside:
+                        sub_ops = parse_sr_lines(inner_lines, inherited_hint=local_hint or current_hint)
+                        if local_hint:
+                            current_hint = local_hint
+                        operations.extend(sub_ops)
+                    elif local_hint:
+                        current_hint = local_hint
+                        code_body = "\n".join(inner_lines) + ("\n" if inner_lines else "")
+                        raw_block = f"### {local_hint}\n" + "\n".join(lines[i:j + 1])
+                        operations.append({
+                            "type": "FULL",
+                            "hint_raw": local_hint,
+                            "full_block": raw_block,
+                            "code": code_body
+                        })
+                    recent_lines = []
+                    i = j + 1
+                    continue
+
+        recent_lines.append(line)
+        i += 1
+
+    return operations
+
+
+def parse_patch_input(raw_text):
+    stripped = raw_text.lstrip()
+    # Kênh dự phòng im lặng: JSON Patch
+    if stripped.startswith("[") or stripped.startswith('{"'):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as e:
+            return [{
+                "type": "PARSE_ERROR",
+                "hint_raw": "JSON Patch",
+                "full_block": stripped[:500],
+                "reason": f"LOI CU PHAP JSON PATCH: {e}"
+            }]
+        items = data.get("patches", data.get("operations", [])) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return [{
+                "type": "PARSE_ERROR",
+                "hint_raw": "JSON Patch",
+                "full_block": stripped[:500],
+                "reason": "JSON PATCH PHAI LA MANG OBJECT [{file, search, replace}]"
+            }]
+        ops = []
+        for idx, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                continue
+            fpath = normalize_relpath(item.get("file") or item.get("path") or "")
+            mode = (item.get("mode") or "").lower()
+            if mode == "full" or ("content" in item and "search" not in item) or ("code" in item and "search" not in item):
+                code = item.get("content", item.get("code", ""))
+                ops.append({
+                    "type": "FULL",
+                    "hint_raw": fpath,
+                    "full_block": json.dumps(item, ensure_ascii=False, indent=2),
+                    "code": code.replace("\r\n", "\n")
+                })
+            elif "search" in item and "replace" in item:
+                ops.append({
+                    "type": "DIFF",
+                    "hint_raw": fpath or None,
+                    "full_block": json.dumps(item, ensure_ascii=False, indent=2),
+                    "search": str(item["search"]).replace("\r\n", "\n"),
+                    "replace": str(item["replace"]).replace("\r\n", "\n")
+                })
+            else:
+                ops.append({
+                    "type": "PARSE_ERROR",
+                    "hint_raw": fpath or f"JSON #{idx}",
+                    "full_block": json.dumps(item, ensure_ascii=False, indent=2),
+                    "reason": "JSON PATCH THIEU TRUONG 'search'/'replace' HOAC 'content'"
+                })
+        return ops
+
+    return parse_sr_lines(raw_text.splitlines())
+
+
+# ---------------- ĐỘNG CƠ KHỚP 4 TẦNG & BÙ THỤT DÒNG ----------------
+
+def normalize_syntax(line):
+    s = line.strip()
+    s = s.replace('"', "'").replace("`", "'")
+    s = re.sub(r"[;,]+$", "", s)
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def get_min_indent(lines):
+    non_empty = [l for l in lines if l.strip()]
+    if not non_empty:
+        return ""
+    return min((re.match(r"^[ \t]*", l).group(0) for l in non_empty), key=len)
+
+
+def adjust_indentation(replace_lines, search_lines, orig_lines):
+    s_ind = get_min_indent(search_lines)
+    o_ind = get_min_indent(orig_lines)
+    if o_ind == s_ind:
+        return replace_lines
+    if o_ind.startswith(s_ind):
+        delta = o_ind[len(s_ind):]
+        return [delta + l if l.strip() else l for l in replace_lines]
+    if s_ind.startswith(o_ind):
+        cut = len(s_ind) - len(o_ind)
+        res = []
+        for l in replace_lines:
+            if not l.strip():
+                res.append(l)
+            elif len(l) >= cut and not l[:cut].strip():
+                res.append(l[cut:])
+            else:
+                res.append(l)
+        return res
+    return replace_lines
+
+
+def has_elided_lines(search_txt):
+    for l in search_txt.splitlines():
+        if l.strip() in {"...", "// ...", "# ...", "/* ... */", "{/* ... */}"}:
+            return True
+    return False
+
+
+def find_smart_matches_in_content(content, search_txt):
+    norm_content = content.replace("\r\n", "\n")
+    norm_search = search_txt.replace("\r\n", "\n")
+
+    # TẦNG 1: KHỚP NGUYÊN BẢN 100%
+    exact_hits = []
+    start = 0
+    while True:
+        idx = norm_content.find(norm_search, start)
+        if idx == -1:
+            break
+        exact_hits.append((idx, idx + len(norm_search), norm_search, None))
+        start = idx + 1
+    if exact_hits:
+        return "EXACT", exact_hits
+
+    orig_lines = norm_content.splitlines(keepends=True)
+    orig_stripped = [l.strip() for l in orig_lines]
+    orig_non_empty_indices = [i for i, l in enumerate(orig_stripped) if l != ""]
+    orig_non_empty_vals = [orig_stripped[i] for i in orig_non_empty_indices]
+
+    search_lines = norm_search.splitlines()
+    search_non_empty = [l.strip() for l in search_lines if l.strip() != ""]
+    if not search_non_empty:
+        return "NONE", []
+
+    m_len = len(search_non_empty)
+    n_len = len(orig_non_empty_vals)
+
+    # TẦNG 2: BỎ QUA THỤT DÒNG & DÒNG TRỐNG THỪA
+    t2_hits = []
+    if m_len <= n_len:
+        for k in range(n_len - m_len + 1):
+            if orig_non_empty_vals[k:k + m_len] == search_non_empty:
+                start_line = orig_non_empty_indices[k]
+                end_line = orig_non_empty_indices[k + m_len - 1]
+                matched_lines = orig_lines[start_line:end_line + 1]
+                char_start = sum(len(x) for x in orig_lines[:start_line])
+                char_end = char_start + sum(len(x) for x in matched_lines)
+                t2_hits.append((char_start, char_end, "".join(matched_lines), matched_lines))
+    if t2_hits:
+        return "INDENT_TOLERANT", t2_hits
+
+    # TẦNG 3: CHUẨN HÓA CÚ PHÁP TRÌNH BÀY
+    if m_len >= 2 and m_len <= n_len:
+        search_syn = [normalize_syntax(x) for x in search_non_empty]
+        orig_syn = [normalize_syntax(x) for x in orig_non_empty_vals]
+        t3_hits = []
+        for k in range(n_len - m_len + 1):
+            if orig_syn[k:k + m_len] == search_syn:
+                start_line = orig_non_empty_indices[k]
+                end_line = orig_non_empty_indices[k + m_len - 1]
+                matched_lines = orig_lines[start_line:end_line + 1]
+                char_start = sum(len(x) for x in orig_lines[:start_line])
+                char_end = char_start + sum(len(x) for x in matched_lines)
+                t3_hits.append((char_start, char_end, "".join(matched_lines), matched_lines))
+        if t3_hits:
+            return "SYNTAX_NORMALIZED", t3_hits
+
+    # TẦNG 4: KHỚP TƯƠNG ĐỒNG >= 92% CÓ KHÓA 2 BIÊN
+    if m_len >= 4 and m_len <= n_len:
+        first_anchor = normalize_syntax(search_non_empty[0])
+        last_anchor = normalize_syntax(search_non_empty[-1])
+        search_joined = "\n".join(normalize_syntax(x) for x in search_non_empty)
+
+        scored_candidates = []
+        for k in range(n_len):
+            if normalize_syntax(orig_non_empty_vals[k]) != first_anchor:
+                continue
+            min_end = max(k + 3, k + m_len - 3)
+            max_end = min(n_len - 1, k + m_len + 2)
+            for end_k in range(min_end, max_end + 1):
+                if normalize_syntax(orig_non_empty_vals[end_k]) != last_anchor:
+                    continue
+                cand_joined = "\n".join(normalize_syntax(x) for x in orig_non_empty_vals[k:end_k + 1])
+                ratio = difflib.SequenceMatcher(None, search_joined, cand_joined).ratio()
+                if ratio >= 0.92:
+                    start_line = orig_non_empty_indices[k]
+                    end_line = orig_non_empty_indices[end_k]
+                    matched_lines = orig_lines[start_line:end_line + 1]
+                    char_start = sum(len(x) for x in orig_lines[:start_line])
+                    char_end = char_start + sum(len(x) for x in matched_lines)
+                    scored_candidates.append((ratio, char_start, char_end, "".join(matched_lines), matched_lines))
+
+        if scored_candidates:
+            scored_candidates.sort(key=lambda x: x[0], reverse=True)
+            best = scored_candidates[0]
+            if len(scored_candidates) == 1 or (best[0] - scored_candidates[1][0] >= 0.08):
+                pct = int(round(best[0] * 100))
+                return f"FUZZY_ANCHORED_{pct}%", [(best[1], best[2], best[3], best[4])]
+            else:
+                return "FUZZY_AMBIGUOUS", scored_candidates
+
+    return "NONE", []
+
+
+def apply_match_to_ram(norm_content, tier, hit, search_txt, replace_txt):
+    char_start, char_end, _, matched_lines = hit
+    norm_replace = replace_txt.replace("\r\n", "\n")
+
+    if norm_replace == "":
+        final_replace = ""
+    elif tier == "EXACT" or not matched_lines:
+        final_replace = norm_replace
+    else:
+        rep_lines = norm_replace.splitlines()
+        s_lines = search_txt.replace("\r\n", "\n").splitlines()
+        adjusted = adjust_indentation(rep_lines, s_lines, matched_lines)
+        final_replace = "\n".join(adjusted)
+        if matched_lines[-1].endswith("\n") and not final_replace.endswith("\n"):
+            final_replace += "\n"
+
+    return norm_content[:char_start] + final_replace + norm_content[char_end:]
+
+
+def check_already_applied_in_content(content, replace_txt):
+    if not replace_txt.strip():
+        return False
+    tier, hits = find_smart_matches_in_content(content, replace_txt)
+    return tier in {"EXACT", "INDENT_TOLERANT", "SYNTAX_NORMALIZED"} and len(hits) > 0
+
+
+def check_already_applied_near_hit(content, hit, replace_txt):
+    if not replace_txt.strip():
+        return False
+    char_start, char_end, _, _ = hit
+    before_ctx = content[max(0, char_start - 800):char_start]
+    after_ctx = content[char_end:min(len(content), char_end + 800)]
+    return check_already_applied_in_content(before_ctx, replace_txt) or check_already_applied_in_content(after_ctx, replace_txt)
+
+
+def find_files_smart(snippet, repo_files, ram_vfs):
+    found_single = []
+    found_multi = []
+    for rf in repo_files:
+        c = ram_vfs[rf] if rf in ram_vfs else read_text_for_scan(rf)
+        if c is None:
+            continue
+        tier, hits = find_smart_matches_in_content(c, snippet)
+        if tier == "FUZZY_AMBIGUOUS":
+            found_multi.append(f"{rf} (nhieu vi tri tuong dong)")
+        elif len(hits) == 1:
+            found_single.append((rf, tier, hits[0]))
+        elif len(hits) > 1:
+            found_multi.append(f"{rf} ({len(hits)} vi tri)")
+    return found_single, found_multi
+
+
+def find_already_applied_repo(replace_txt, repo_files, ram_vfs):
+    if not replace_txt.strip():
+        return []
+    matched = []
+    for rf in repo_files:
+        c = ram_vfs[rf] if rf in ram_vfs else read_text_for_scan(rf)
+        if c is not None and check_already_applied_in_content(c, replace_txt):
+            matched.append(rf)
+    return matched
+
+
+# ---------------- ĐỘT PHÁ 6: CHẨN ĐOÁN DÒNG GẦN ĐÚNG ----------------
+
+def build_fuzzy_diagnostic(filepath, search_txt, ram_vfs):
+    if not filepath:
+        return ""
+    content = ram_vfs.get(filepath)
+    if content is None and os.path.isfile(filepath):
+        content = read_text_for_scan(filepath)
+    if not content:
+        return ""
+
+    orig_lines = content.splitlines()
+    s_lines = [l.strip() for l in search_txt.splitlines() if l.strip()]
+    if not orig_lines or not s_lines:
+        return ""
+
+    win = max(1, min(len(s_lines) + 2, len(orig_lines)))
+    s_head = normalize_syntax(s_lines[0])
+    s_joined = "\n".join(normalize_syntax(x) for x in s_lines[:8])
+
+    best_ratio = 0.0
+    best_range = None
+    step = 1 if len(orig_lines) <= 1500 else max(1, win // 3)
+
+    # Ưu tiên quét quanh các dòng có độ tương đồng dòng đầu > 0.55 nếu file quá dài
+    candidates = range(0, max(1, len(orig_lines) - win + 1), step)
+    if len(orig_lines) > 1500:
+        anchor_starts = [
+            idx for idx, ln in enumerate(orig_lines)
+            if difflib.SequenceMatcher(None, s_head, normalize_syntax(ln)).ratio() >= 0.55
+        ]
+        if anchor_starts:
+            candidates = anchor_starts
+
+    for idx in candidates:
+        end_idx = min(len(orig_lines), idx + win)
+        chunk_lines = [normalize_syntax(x) for x in orig_lines[idx:end_idx] if x.strip()]
+        if not chunk_lines:
+            continue
+        ratio = difflib.SequenceMatcher(None, s_joined, "\n".join(chunk_lines[:8])).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_range = (idx, end_idx)
+
+    if not best_range or best_ratio < 0.35:
+        return ""
+
+    start_idx, end_idx = best_range
+    preview_end = min(end_idx, start_idx + 6)
+    pct = int(round(best_ratio * 100))
+    hint_lines = [f"# [GOI Y VI TRI GAN NHAT trong {filepath} | Dong {start_idx + 1}-{end_idx} | Do khop ~{pct}%]"]
+    for ln_no in range(start_idx, preview_end):
+        hint_lines.append(f"#   {ln_no + 1:>4}: {orig_lines[ln_no]}")
+    return "\n".join(hint_lines)
+
+
+# ---------------- ĐỘT PHÁ 3: TRẠM GÁC HẬU KIỂM TOÀN VẸN (SENTINEL GATE DELTA) ----------------
+
+RE_LEAK_MARKER = re.compile(r"^(?:<{4,}\s+SEARCH\b|>{4,}\s+REPLACE\b|={4,}\s*$|<<<<<<< |>>>>>>> )")
+
+
+def count_leak_markers(text):
+    return sum(1 for ln in text.splitlines() if RE_LEAK_MARKER.match(ln))
+
+
+def count_md_h2_outside_fences(text):
+    counts = {}
+    active = None
+    for ln in text.splitlines():
+        if active is None:
+            m = RE_FENCE_OPEN.match(ln)
+            if m and not (m.group("fence")[0] == "`" and "`" in m.group("info")):
+                active = (m.group("fence")[0], len(m.group("fence")))
+                continue
+            if ln.startswith("## ") and ln.strip() != "##":
+                key = re.sub(r"\s+", " ", ln.strip())
+                counts[key] = counts.get(key, 0) + 1
+        else:
+            f_char, f_len = active
+            if re.match(rf"^{re.escape(f_char)}{{{f_len},}}\s*$", ln):
+                active = None
+    return counts
+
+
+def has_unbalanced_md_fences(text):
+    active = None
+    for ln in text.splitlines():
+        if active is None:
+            m = RE_FENCE_OPEN.match(ln)
+            if m and not (m.group("fence")[0] == "`" and "`" in m.group("info")):
+                active = (m.group("fence")[0], len(m.group("fence")))
+        else:
+            f_char, f_len = active
+            if re.match(rf"^{re.escape(f_char)}{{{f_len},}}\s*$", ln):
+                active = None
+    return active is not None
+
+
+def run_sentinel_gate(filepath, orig_text, new_text, is_full_mode, diff_searches, diff_replaces):
+    errors = []
+    warnings = []
+    ext = os.path.splitext(filepath.lower())[1]
+
+    # 1. Marker Leak Guard (theo Delta)
+    if not is_full_mode:
+        expected_delta = sum(count_leak_markers(r) for r in diff_replaces) - sum(count_leak_markers(s) for s in diff_searches)
+        actual_delta = count_leak_markers(new_text) - count_leak_markers(orig_text)
+        if actual_delta > expected_delta:
+            errors.append(
+                f"SENTINEL_MARKER_LEAK: Phat hien du {actual_delta - expected_delta} dau phan cach "
+                "(<<<< SEARCH / ==== / >>>> REPLACE) lot ra ngoai trong file sau khi va"
+            )
+
+    # 2. Markdown Guards
+    if ext in {".md", ".mdx"}:
+        if not is_full_mode:
+            orig_h2 = count_md_h2_outside_fences(orig_text)
+            new_h2 = count_md_h2_outside_fences(new_text)
+            rep_h2 = {}
+            src_h2 = {}
+            for r in diff_replaces:
+                for k, v in count_md_h2_outside_fences(r).items():
+                    rep_h2[k] = rep_h2.get(k, 0) + v
+            for s in diff_searches:
+                for k, v in count_md_h2_outside_fences(s).items():
+                    src_h2[k] = src_h2.get(k, 0) + v
+
+            for h, n_cnt in new_h2.items():
+                o_cnt = orig_h2.get(h, 0)
+                if o_cnt == 1 and n_cnt >= 2:
+                    intended_delta = rep_h2.get(h, 0) - src_h2.get(h, 0)
+                    if (n_cnt - o_cnt) > max(0, intended_delta):
+                        errors.append(
+                            f"SENTINEL_HEADING_DUP: Tieu de '{h}' von co 1 lan nay bi nhan ban thanh {n_cnt} lan!"
+                        )
+
+        new_unbalanced = has_unbalanced_md_fences(new_text)
+        orig_unbalanced = has_unbalanced_md_fences(orig_text) if orig_text else False
+        if new_unbalanced and not orig_unbalanced:
+            errors.append("SENTINEL_FENCE_UNBALANCED: Thieu dau dong code block (``` hoac ~~~) trong file Markdown")
+        elif new_unbalanced and orig_unbalanced:
+            warnings.append("File Markdown von bi lech fence tu truoc va hien van chua can bang")
+
+    # 3. RAM AST / Syntax Guard (0-dependency trong Python)
+    if ext == ".json":
+        try:
+            json.loads(new_text)
+        except json.JSONDecodeError as e:
+            errors.append(f"SENTINEL_JSON_SYNTAX: Loi cu phap JSON sau khi va ({e})")
+    elif ext == ".py":
+        try:
+            ast.parse(new_text, filename=filepath)
+        except SyntaxError as e:
+            errors.append(f"SENTINEL_PY_SYNTAX: Loi cu phap Python sau khi va (dong {e.lineno}: {e.msg})")
+
+    return errors, warnings
+
+
+# ---------------- MAIN EXECUTION PIPELINE ----------------
+
+def main():
+    parser = argparse.ArgumentParser(description="Apply AI S&R / Full patches safely in Codespaces")
+    parser.add_argument("patch_file", nargs="?", default="patch.txt", help="Duong dan file patch (mac dinh: patch.txt)")
+    parser.add_argument("--dry-run", action="store_true", help="Chay gia lap tren RAM, khong ghi xuong dia")
+    parser.add_argument("--strict", action="store_true", help="All-or-Nothing toan repo: 1 file loi la huy ghi tat ca")
+    parser.add_argument("--no-backup", action="store_true", help="Khong tao ban sao luu trong .patch_backups/")
+    args = parser.parse_args()
+
+    patch_path = os.path.abspath(args.patch_file)
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    os.chdir(script_dir)
+
+    if not os.path.exists(patch_path):
+        print(f"[LOI] Khong tim thay file '{args.patch_file}'")
+        sys.exit(1)
+
+    try:
+        raw = read_text_strict(patch_path)
+    except BinaryEncodingError as e:
+        print(f"[LOI] File patch bi loi ma hoa: {e}")
+        sys.exit(1)
+
+    operations = parse_patch_input(raw)
+    if not operations:
+        print(f"[LOI] Khong tim thay khoi SEARCH/REPLACE, FULL_FILE hay JSON Patch hop le trong '{args.patch_file}'")
+        sys.exit(1)
+
+    repo_files = get_all_repo_files()
+    virtual_repo_files = list(repo_files)
+
+    # Trạng thái Staging RAM theo từng file
+    ram_vfs = {}          # filepath -> staged text
+    orig_vfs = {}         # filepath -> original disk text ("" nếu tạo mới)
+    is_new_file = {}      # filepath -> bool
+    file_has_full = {}    # filepath -> bool
+    file_diffs = {}       # filepath -> list of (search_txt, replace_txt)
+    file_op_indices = {}  # filepath -> list of entry indices in op_records
+    failed_files = set()
+    file_fail_reasons = {}
+
+    op_records = []       # list of dicts tracking each block in exact order
+
+    TIER_LABELS = {
+        "EXACT": "Khop chuan 100%",
+        "INDENT_TOLERANT": "Khop thong minh (Tu bu thut dong / dong trong)",
+        "SYNTAX_NORMALIZED": "Khop thong minh (Chuan hoa dau nhay / cham phay)"
+    }
+
+    def load_file_to_ram(fpath):
+        if fpath in ram_vfs:
+            return ram_vfs[fpath]
+        if os.path.isfile(fpath):
+            txt = read_text_strict(fpath)
+            orig_vfs[fpath] = txt
+            ram_vfs[fpath] = txt
+            is_new_file[fpath] = False
+        else:
+            orig_vfs[fpath] = ""
+            ram_vfs[fpath] = ""
+            is_new_file[fpath] = True
+        return ram_vfs[fpath]
+
+    for idx, op in enumerate(operations, 1):
+        op_type = op["type"]
+        hint_raw = op.get("hint_raw")
+
+        if op_type == "PARSE_ERROR":
+            rec = {
+                "idx": idx, "target": hint_raw or "Khong ro", "status": "FAIL",
+                "tag": "[LOI CU PHAP]", "msg": op["reason"],
+                "full_block": op["full_block"], "diag": ""
+            }
+            op_records.append(rec)
+            continue
+
+        existing_file = resolve_existing_file(hint_raw, virtual_repo_files)
+
+        # --- XỬ LÝ KHỐI FULL ---
+        if op_type == "FULL":
+            new_code = op["code"].replace("\r\n", "\n").replace("\r", "\n")
+            target_path = existing_file if existing_file else normalize_relpath(hint_raw)
+            if not target_path:
+                op_records.append({
+                    "idx": idx, "target": "Khong ro file", "status": "FAIL",
+                    "tag": "[LOI]", "msg": "KHONG XAC DINH DUOC DUONG DAN FILE CHO KHOI FULL",
+                    "full_block": op["full_block"], "diag": ""
+                })
+                continue
+
+            try:
+                cur_code = load_file_to_ram(target_path)
+            except BinaryEncodingError as e:
+                failed_files.add(target_path)
+                file_fail_reasons[target_path] = str(e)
+                op_records.append({
+                    "idx": idx, "target": target_path, "status": "FAIL",
+                    "tag": "[LOI ENCODING]", "msg": str(e),
+                    "full_block": op["full_block"], "diag": ""
+                })
+                continue
+
+            existed = not is_new_file[target_path] or target_path in file_op_indices
+            if existed and cur_code.strip() == new_code.strip():
+                op_records.append({
+                    "idx": idx, "target": target_path, "status": "SKIP",
+                    "tag": "[DA CO SAN]", "msg": "Noi dung Full File giong het hien tai (Bo qua)",
+                    "full_block": op["full_block"], "diag": ""
+                })
+                continue
+
+            ram_vfs[target_path] = new_code
+            file_has_full[target_path] = True
+            if target_path not in virtual_repo_files:
+                virtual_repo_files.append(target_path)
+
+            rec_idx = len(op_records)
+            file_op_indices.setdefault(target_path, []).append(rec_idx)
+            tag = "[OK - FULL]" if existed else "[OK - TAO MOI]"
+            msg = "Da ghi de toan bo file (RAM)" if existed else "Da tao file moi va nap full code (RAM)"
+            op_records.append({
+                "idx": idx, "target": target_path, "status": "OK",
+                "tag": tag, "msg": msg, "full_block": op["full_block"], "diag": ""
+            })
+            continue
+
+        # --- XỬ LÝ KHỐI DIFF ---
+        full_block = op["full_block"]
+        search_txt = op["search"]
+        replace_txt = op["replace"]
+
+        if has_elided_lines(search_txt):
+            lbl = existing_file or hint_raw or "Khong ro file"
+            reason = "MO NEO BI RUT GON (...): AI viet tat dau ba cham ben trong SEARCH"
+            if existing_file:
+                failed_files.add(existing_file)
+                file_fail_reasons.setdefault(existing_file, reason)
+            op_records.append({
+                "idx": idx, "target": lbl, "status": "FAIL",
+                "tag": "[LOI]", "msg": reason, "full_block": full_block, "diag": ""
+            })
+            continue
+
+        matched_target = None  # (filepath, tier, hit)
+        resolved_skip = None
+
+        if existing_file:
+            try:
+                c_txt = load_file_to_ram(existing_file)
+            except BinaryEncodingError as e:
+                failed_files.add(existing_file)
+                file_fail_reasons[existing_file] = str(e)
+                op_records.append({
+                    "idx": idx, "target": existing_file, "status": "FAIL",
+                    "tag": "[LOI ENCODING]", "msg": str(e), "full_block": full_block, "diag": ""
+                })
+                continue
+
+            tier, hits = find_smart_matches_in_content(c_txt, search_txt)
+            if tier == "FUZZY_AMBIGUOUS":
+                reason = "TRUNG MO NEO TUONG DONG: Nhieu doan code trong file giong nhau >= 92%"
+                failed_files.add(existing_file)
+                file_fail_reasons.setdefault(existing_file, reason)
+                op_records.append({
+                    "idx": idx, "target": existing_file, "status": "FAIL",
+                    "tag": "[LOI]", "msg": reason, "full_block": full_block,
+                    "diag": build_fuzzy_diagnostic(existing_file, search_txt, ram_vfs)
+                })
+                continue
+            elif len(hits) == 1:
+                if check_already_applied_near_hit(c_txt, hits[0], replace_txt):
+                    reason = "CANH BAO TRUNG LAP: Tim thay ca mo neo (SEARCH) LAN code moi (REPLACE) ngay canh nhau"
+                    failed_files.add(existing_file)
+                    file_fail_reasons.setdefault(existing_file, reason)
+                    op_records.append({
+                        "idx": idx, "target": existing_file, "status": "FAIL",
+                        "tag": "[LOI]", "msg": reason, "full_block": full_block, "diag": ""
+                    })
+                    continue
+                matched_target = (existing_file, tier, hits[0])
+            elif len(hits) > 1:
+                reason = f"TRUNG MO NEO: Xuat hien {len(hits)} vi tri trong cung file"
+                failed_files.add(existing_file)
+                file_fail_reasons.setdefault(existing_file, reason)
+                op_records.append({
+                    "idx": idx, "target": existing_file, "status": "FAIL",
+                    "tag": "[LOI]", "msg": reason, "full_block": full_block, "diag": ""
+                })
+                continue
+            else:
+                if check_already_applied_in_content(c_txt, replace_txt):
+                    resolved_skip = (existing_file, "Code moi da ton tai san (Bo qua)")
+
+        if not matched_target and not resolved_skip:
+            s_single, s_multi = find_files_smart(search_txt, virtual_repo_files, ram_vfs)
+            if s_multi:
+                lbl = existing_file or hint_raw or "Tu do repo"
+                reason = f"TRUNG MO NEO nhieu lan trong file: {', '.join(s_multi)}"
+                if existing_file:
+                    failed_files.add(existing_file)
+                op_records.append({
+                    "idx": idx, "target": lbl, "status": "FAIL",
+                    "tag": "[LOI]", "msg": reason, "full_block": full_block, "diag": ""
+                })
+                continue
+            elif len(s_single) > 1:
+                lbl = existing_file or hint_raw or "Tu do repo"
+                reason = f"TRUNG MO NEO o nhieu file khac nhau: {[x[0] for x in s_single]}"
+                if existing_file:
+                    failed_files.add(existing_file)
+                op_records.append({
+                    "idx": idx, "target": lbl, "status": "FAIL",
+                    "tag": "[LOI]", "msg": reason, "full_block": full_block, "diag": ""
+                })
+                continue
+            elif len(s_single) == 1:
+                cand_file, cand_tier, cand_hit = s_single[0]
+                try:
+                    cand_txt = load_file_to_ram(cand_file)
+                except BinaryEncodingError as e:
+                    failed_files.add(cand_file)
+                    op_records.append({
+                        "idx": idx, "target": cand_file, "status": "FAIL",
+                        "tag": "[LOI ENCODING]", "msg": str(e), "full_block": full_block, "diag": ""
+                    })
+                    continue
+                if check_already_applied_near_hit(cand_txt, cand_hit, replace_txt):
+                    reason = "CANH BAO TRUNG LAP: Tim thay ca mo neo (SEARCH) LAN code moi (REPLACE) ngay canh nhau"
+                    failed_files.add(cand_file)
+                    op_records.append({
+                        "idx": idx, "target": cand_file, "status": "FAIL",
+                        "tag": "[LOI]", "msg": reason, "full_block": full_block, "diag": ""
+                    })
+                    continue
+                matched_target = (cand_file, cand_tier, cand_hit)
+            else:
+                r_files = find_already_applied_repo(replace_txt, virtual_repo_files, ram_vfs)
+                if r_files:
+                    resolved_skip = (", ".join(r_files), "Da duoc va tu truoc (Bo qua)")
+                else:
+                    lbl = existing_file or hint_raw or "Khong ro file"
+                    reason = "KHONG TIM THAY mo neo (ke ca sau khi thu bu thut dong & chuan hoa)"
+                    if existing_file:
+                        failed_files.add(existing_file)
+                        file_fail_reasons.setdefault(existing_file, reason)
+                    op_records.append({
+                        "idx": idx, "target": lbl, "status": "FAIL",
+                        "tag": "[LOI]", "msg": reason, "full_block": full_block,
+                        "diag": build_fuzzy_diagnostic(existing_file, search_txt, ram_vfs)
+                    })
+                    continue
+
+        if resolved_skip:
+            op_records.append({
+                "idx": idx, "target": resolved_skip[0], "status": "SKIP",
+                "tag": "[DA CO SAN]", "msg": resolved_skip[1],
+                "full_block": full_block, "diag": ""
+            })
+            continue
+
+        # Áp dụng trên RAM buffer của file mục tiêu
+        t_file, t_tier, t_hit = matched_target
+        ram_vfs[t_file] = apply_match_to_ram(ram_vfs[t_file], t_tier, t_hit, search_txt, replace_txt)
+        file_diffs.setdefault(t_file, []).append((search_txt, replace_txt))
+
+        rec_idx = len(op_records)
+        file_op_indices.setdefault(t_file, []).append(rec_idx)
+        tier_desc = TIER_LABELS.get(t_tier, f"Khop cau truc khoa 2 bien ({t_tier.split('_')[-1]})")
+        tag = "[OK - VA DIFF]" if t_tier == "EXACT" else "[OK - VA SMART]"
+        op_records.append({
+            "idx": idx, "target": t_file, "status": "OK",
+            "tag": tag, "msg": tier_desc, "full_block": full_block, "diag": ""
+        })
+
+    # ---------------- CHẠY SENTINEL GATE TRÊN TỪNG FILE ĐÃ STAGED ----------------
+    sentinel_warnings = []
+    for fpath, staged_text in ram_vfs.items():
+        if fpath in failed_files:
+            continue
+        if fpath not in file_op_indices:
+            continue
+        diffs = file_diffs.get(fpath, [])
+        s_list = [d[0] for d in diffs]
+        r_list = [d[1] for d in diffs]
+        s_errs, s_warns = run_sentinel_gate(
+            fpath, orig_vfs.get(fpath, ""), staged_text,
+            file_has_full.get(fpath, False), s_list, r_list
+        )
+        for w in s_warns:
+            sentinel_warnings.append(f"  [CANH BAO] {fpath}: {w}")
+        if s_errs:
+            failed_files.add(fpath)
+            file_fail_reasons[fpath] = " | ".join(s_errs)
+
+    # ---------------- ROLLBACK NGUYÊN TỬ THEO FILE ----------------
+    for fpath in failed_files:
+        reason = file_fail_reasons.get(fpath, "Co khoi loi trong cung file")
+        for rec_idx in file_op_indices.get(fpath, []):
+            rec = op_records[rec_idx]
+            if rec["status"] == "OK":
+                rec["status"] = "ROLLBACK"
+                rec["tag"] = "[ROLLBACK]"
+                rec["msg"] = f"Huy ghi file de bao toan nguyen ven ({reason})"
+
+    any_failure = any(r["status"] in {"FAIL", "ROLLBACK"} for r in op_records)
+    strict_aborted = args.strict and any_failure
+
+    if strict_aborted:
+        for rec in op_records:
+            if rec["status"] == "OK":
+                rec["status"] = "ROLLBACK"
+                rec["tag"] = "[STRICT-ABORT]"
+                rec["msg"] = "Huy ghi do che do --strict (co loi o file khac)"
+
+    # ---------------- GHI ĐĨA AN TOÀN + AUTO-BACKUP ----------------
+    files_to_write = []
+    if not args.dry_run and not strict_aborted:
+        for fpath, staged_text in ram_vfs.items():
+            if fpath in failed_files or fpath not in file_op_indices:
+                continue
+            if not is_new_file.get(fpath, False) and staged_text == orig_vfs.get(fpath, ""):
+                continue
+            files_to_write.append(fpath)
+
+    backup_dir = None
+    if files_to_write and not args.no_backup:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir = os.path.join(".patch_backups", ts)
+        for fpath in files_to_write:
+            if not is_new_file.get(fpath, False) and os.path.isfile(fpath):
+                dst = os.path.join(backup_dir, fpath)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(fpath, dst)
+
+    for fpath in files_to_write:
+        write_text_clean(fpath, ram_vfs[fpath])
+
+    # ---------------- XUẤT failed_patches.txt & BÁO CÁO ----------------
+    fail_records = [r for r in op_records if r["status"] in {"FAIL", "ROLLBACK"}]
+    if not args.dry_run:
+        if fail_records:
+            with open("failed_patches.txt", "w", encoding="utf-8", newline="\n") as ff:
+                ff.write("# DANH SACH CAC KHOI CHUA AP DUNG - SUA KHOI LOI VA CHAY LAI\n")
+                ff.write("# Meo: File bi ROLLBACK kem san cac khoi anh em de ban chay lai 'python3 apply_patch.py failed_patches.txt'\n\n")
+                for r in fail_records:
+                    ff.write(f"### [KHOI {r['idx']} - {r['status']}] File muc tieu: {r['target']} | Ly do: {r['msg']}\n")
+                    if r["diag"]:
+                        ff.write(r["diag"] + "\n")
+                    ff.write(r["full_block"].rstrip() + "\n\n")
+        else:
+            if os.path.exists("failed_patches.txt"):
+                os.remove("failed_patches.txt")
+
+    cnt_ok = sum(1 for r in op_records if r["status"] == "OK")
+    cnt_skip = sum(1 for r in op_records if r["status"] == "SKIP")
+    cnt_fail = sum(1 for r in op_records if r["status"] == "FAIL")
+    cnt_rb = sum(1 for r in op_records if r["status"] == "ROLLBACK")
+
+    mode_lbl = " [DRY-RUN - KHONG GHI DIA]" if args.dry_run else (" [STRICT REPO-ATOMIC]" if args.strict else "")
+    print(f"\n==================== BAO CAO TONG KET VA CODE{mode_lbl} ====================")
+    print(f"Tong so khoi quet duoc       : {len(op_records)}")
+    print(f"- THANH CONG (DIFF/FULL/MOI) : {cnt_ok} khoi ({len(files_to_write)} file da ghi)")
+    print(f"- DA CO SAN (BO QUA)         : {cnt_skip} khoi")
+    print(f"- THAT BAI                   : {cnt_fail} khoi")
+    if cnt_rb:
+        print(f"- ROLLBACK BAO TOAN FILE     : {cnt_rb} khoi")
+    if backup_dir and os.path.isdir(backup_dir):
+        print(f"- BACKUP FILE GOC TAI        : {backup_dir}/")
+    print("------------------------------------------------------------------")
+    print("DANH SACH TRINH TU TOAN BO CAC KHOI:")
+    for r in op_records:
+        print(f"  {r['tag']:<15} Khoi {r['idx']:<2} -> {r['target']} | {r['msg']}")
+
+    if sentinel_warnings:
+        print("\n---------------- CANH BAO SENTINEL GATE ----------------")
+        for w in sentinel_warnings:
+            print(w)
+
+    if fail_records:
+        print("\n================ CHI TIET CAC KHOI LOI / ROLLBACK ================")
+        if not args.dry_run:
+            print("(Da luu day du vao 'failed_patches.txt' kem goi y dong gan dung)\n")
+        for r in fail_records:
+            print(f">>> [{r['status']} KHOI {r['idx']}] File: {r['target']} | Ly do: {r['msg']}")
+            if r["diag"]:
+                print(r["diag"])
+            print(r["full_block"])
+            print("-" * 66)
+    print("==================================================================\n")
+
+    if fail_records:
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+
+chmod +x apply_patch.py
+touch .gitignore
+for entry in "patch.txt" "failed_patches.txt" ".patch_backups/"; do
+  if ! grep -qxF "$entry" .gitignore; then
+    [ -s .gitignore ] && [ -n "$(tail -c1 .gitignore)" ] && printf '\n' >> .gitignore
+    printf '%s\n' "$entry" >> .gitignore
+  fi
+done
